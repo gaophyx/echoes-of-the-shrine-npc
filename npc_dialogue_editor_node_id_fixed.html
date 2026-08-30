@@ -1,0 +1,375 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NPC Dialogue Editor</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,sans-serif;background:#111827;color:#e5e7eb}
+header{padding:14px 18px;background:#0b1220;border-bottom:1px solid #263244;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+h1{font-size:18px;margin:0 20px 0 0}button{background:#2563eb;color:white;border:0;border-radius:6px;padding:9px 12px;cursor:pointer}button.secondary{background:#374151}button.danger{background:#b91c1c}
+main{display:grid;grid-template-columns:290px 1fr 360px;height:calc(100vh - 61px)}
+aside,.inspector{padding:14px;border-right:1px solid #263244;overflow:auto}.inspector{border-left:1px solid #263244;border-right:0}
+label{display:block;font-size:12px;color:#9ca3af;margin:10px 0 5px}input,textarea,select{width:100%;background:#0f172a;color:#e5e7eb;border:1px solid #374151;border-radius:6px;padding:9px}textarea{min-height:90px;resize:vertical}
+.node-list{margin-top:15px}.node{padding:10px;border:1px solid #374151;border-radius:7px;margin-bottom:7px;cursor:pointer;background:#172033}.node.active{border-color:#60a5fa}
+.canvas{position:relative;overflow:auto;background-color:#0f172a;background-image:radial-gradient(#263244 1px,transparent 1px);background-size:20px 20px}
+.card{position:absolute;width:230px;background:#182235;border:1px solid #475569;border-radius:9px;padding:10px;box-shadow:0 8px 24px #0006;cursor:grab}
+.card strong{display:block;color:#93c5fd;margin-bottom:6px}.card p{font-size:13px;margin:0 0 8px;color:#d1d5db;max-height:70px;overflow:hidden}
+.reply{font-size:11px;padding:5px;border-top:1px solid #334155;color:#cbd5e1}
+.row{display:flex;gap:6px}.row>*{flex:1}.hint{font-size:12px;color:#94a3b8;margin-top:8px}
+#code{height:260px;font-family:ui-monospace,monospace;font-size:12px}
+#errors{color:#fca5a5;font-size:12px;margin-top:8px}
+
+.modal-backdrop{position:fixed;inset:0;background:rgba(0,0,0,.72);display:none;align-items:center;justify-content:center;z-index:9999}
+.modal-backdrop.show{display:flex}
+.modal{width:min(420px,calc(100vw - 32px));background:#182235;border:1px solid #475569;border-radius:10px;box-shadow:0 20px 60px #000b;padding:18px}
+.modal h3{margin:0 0 8px;color:#fca5a5}
+.modal p{color:#cbd5e1;margin:0 0 18px;line-height:1.45}
+.modal-actions{display:flex;justify-content:flex-end;gap:8px}
+</style>
+</head>
+<body>
+<header>
+<h1>NPC Dialogue Editor</h1>
+<button onclick="newDialogue()">New</button>
+<button onclick="addNode()">+ Node</button>
+<button onclick="addReply()">+ Reply</button>
+<button onclick="exportCode()">Export Code</button>
+<button class="secondary" onclick="importCode()">Import Code</button>
+<button class="secondary" onclick="copyCode()">Copy</button>
+</header>
+
+<div id="deleteModal" class="modal-backdrop" role="dialog" aria-modal="true">
+  <div class="modal">
+    <h3>Delete Node?</h3>
+    <p id="deleteMessage">This will remove the node and disconnect replies pointing to it.</p>
+    <div class="modal-actions">
+      <button id="deleteCancel" class="secondary">Cancel</button>
+      <button id="deleteConfirm" class="danger">Delete Node</button>
+    </div>
+  </div>
+</div>
+<main>
+<aside>
+<label>NPC Name</label><input id="npcName" oninput="state.name=this.value">
+<label>Start Node</label><select id="startNode" onchange="state.start=this.value"></select>
+<div class="hint">Click a node to edit it. Drag nodes around the canvas.</div>
+<div class="node-list" id="nodeList"></div>
+</aside>
+<section class="canvas" id="canvas"></section>
+<section class="inspector">
+<div id="editor"></div>
+<label>Generated / Imported Code</label>
+<textarea id="code" placeholder="Exported dialogue code appears here..."></textarea>
+<div id="errors"></div>
+</section>
+</main>
+<script>
+const KEY="npc-dialogue-editor-v1";
+let state={version:1,name:"Guard",start:"intro",nodes:{}};
+let selected=null;
+
+function newDialogue(){
+ state={version:1,name:"Guard",start:"intro",nodes:{
+ intro:{text:"Halt! Who are you?",replies:[{text:"I'm a traveler.",next:"traveler"},{text:"None of your business.",next:"rude"}],x:80,y:80},
+ traveler:{text:"A traveler, huh? Where are you headed?",replies:[{text:"The northern village.",next:"end"}],x:380,y:180},
+ rude:{text:"Watch your tongue.",replies:[{text:"Sorry.",next:"intro"}],x:380,y:400},
+ end:{text:"Very well. Move along.",replies:[],x:680,y:180}
+ }};
+ selected="intro"; save(); render();
+}
+function slug(s){return (s||"node").toLowerCase().replace(/[^a-z0-9_]+/g,"_").replace(/^_+|_+$/g,"")||"node"}
+function uniqueId(base){
+ let id=slug(base), n=1; while(state.nodes[id]) id=slug(base)+"_"+n++; return id;
+}
+function addNode(){
+ const id=uniqueId("node");
+ state.nodes[id]={text:"New dialogue...",replies:[],x:100+Object.keys(state.nodes).length*30,y:100+Object.keys(state.nodes).length*30};
+ selected=id; save(); render();
+}
+function addReply(){
+  if(!selected)return;
+
+  const replies=state.nodes[selected].replies;
+
+  if(replies.length>=3){
+    alert("A node can have a maximum of 3 replies.");
+    return;
+  }
+
+  replies.push({
+    text:"New reply",
+    next:""
+  });
+
+  save();
+  render();
+}
+let pendingDeleteNode=null;
+
+function deleteNode(id){
+ if(!id || !state.nodes[id]) return;
+ const ids=Object.keys(state.nodes);
+ if(ids.length<=1){
+   showMessage("Cannot Delete Node","You need at least one node.");
+   return;
+ }
+ pendingDeleteNode=id;
+ document.getElementById("deleteMessage").textContent =
+   'Delete "'+id+'"? Any replies pointing to this node will become END.';
+ document.getElementById("deleteModal").classList.add("show");
+}
+
+function closeDeleteModal(){
+ pendingDeleteNode=null;
+ document.getElementById("deleteModal").classList.remove("show");
+}
+
+function confirmDeleteNode(){
+ const id=pendingDeleteNode;
+ closeDeleteModal();
+ if(!id || !state.nodes[id]) return;
+
+ delete state.nodes[id];
+
+ for(const n of Object.values(state.nodes)){
+   for(const r of n.replies){
+     if(r.next===id) r.next="";
+   }
+ }
+
+ if(state.start===id) state.start=Object.keys(state.nodes)[0];
+ selected=state.start;
+ save();
+ render();
+}
+
+function showMessage(title,message){
+ document.getElementById("deleteModal").querySelector("h3").textContent=title;
+ document.getElementById("deleteMessage").textContent=message;
+ const confirm=document.getElementById("deleteConfirm");
+ confirm.style.display="none";
+ document.getElementById("deleteCancel").textContent="OK";
+ document.getElementById("deleteModal").classList.add("show");
+ confirm.dataset.messageOnly="true";
+}
+
+document.getElementById("deleteConfirm").addEventListener("click",()=>{
+ const btn=document.getElementById("deleteConfirm");
+ if(btn.dataset.messageOnly==="true"){
+   btn.dataset.messageOnly="";
+   btn.style.display="";
+   document.getElementById("deleteCancel").textContent="Cancel";
+   closeDeleteModal();
+   return;
+ }
+ confirmDeleteNode();
+});
+
+document.getElementById("deleteCancel").addEventListener("click",()=>{
+ const btn=document.getElementById("deleteConfirm");
+ if(btn.dataset.messageOnly==="true"){
+   btn.dataset.messageOnly="";
+   btn.style.display="";
+   btn.textContent="Delete Node";
+ }
+ document.getElementById("deleteCancel").textContent="Cancel";
+ closeDeleteModal();
+});
+
+document.getElementById("deleteModal").addEventListener("click",(e)=>{
+ if(e.target.id==="deleteModal") closeDeleteModal();
+});
+
+function updateNode(field,val){state.nodes[selected][field]=val;save();render(false)}
+function render(full=true){
+ document.getElementById("npcName").value=state.name;
+ const start=document.getElementById("startNode");
+ start.innerHTML=Object.keys(state.nodes).map(id=>`<option value="${esc(id)}">${esc(id)}</option>`).join("");
+ start.value=state.start;
+ const list=document.getElementById("nodeList");
+ list.innerHTML=Object.entries(state.nodes).map(([id,n])=>`<div class="node ${id===selected?'active':''}" onclick="selected='${js(id)}';render()"><b>${esc(id)}</b><br><small>${esc(n.text.slice(0,60))}</small></div>`).join("");
+ const canvas=document.getElementById("canvas"); canvas.innerHTML="";
+ for(const [id,n] of Object.entries(state.nodes)){
+  const c=document.createElement("div"); c.className="card"; c.style.left=n.x+"px"; c.style.top=n.y+"px";
+  c.innerHTML=`<strong>${esc(id)}</strong><p>${esc(n.text)}</p>`+n.replies.map(r=>`<div class="reply">→ ${esc(r.text)} <small>(${esc(r.next||"END")})</small></div>`).join("");
+  c.onclick=e=>{e.stopPropagation();selected=id;render()};
+  drag(c,id); canvas.appendChild(c);
+ }
+ renderInspector();
+}
+function renderInspector(){
+  const ed=document.getElementById("editor");
+
+  if(!selected||!state.nodes[selected]){
+    ed.innerHTML="<p>Select a node.</p>";
+    return;
+  }
+
+  const n=state.nodes[selected];
+  const currentId=selected;
+
+  ed.innerHTML=`<h3>${esc(currentId)}</h3>
+
+  <label>Node ID</label>
+  <div class="row">
+    <input id="nodeId" value="${esc(currentId)}">
+    <button id="renameNodeBtn">Rename</button>
+  </div>
+
+  <label>NPC Text</label>
+  <textarea id="nodeText">${esc(n.text)}</textarea>
+
+  <label>Replies</label>
+  <div id="replies">${n.replies.map((r,i)=>`<div style="border:1px solid #374151;padding:8px;border-radius:6px;margin:7px 0">
+  <input class="rt" data-i="${i}" value="${esc(r.text)}" placeholder="Reply text">
+
+  <label>Next Node</label>
+  <select class="rn" data-i="${i}">
+    <option value="">END</option>
+    ${Object.keys(state.nodes).map(id=>`<option value="${esc(id)}">${esc(id)}</option>`).join("")}
+  </select>
+
+  <button class="danger" style="margin-top:6px" onclick="removeReply(${i})">Delete Reply</button>
+  </div>`).join("")}</div>
+
+  <button
+  class="secondary"
+  onclick="addReply()"
+  ${n.replies.length >= 3 ? 'disabled title="Maximum 3 replies"' : ''}
+>
+  + Reply
+</button>
+  <button id="deleteNodeBtn" class="danger" style="float:right">Delete Node</button>`;
+
+  document.getElementById("renameNodeBtn").onclick=()=>{
+    const input=document.getElementById("nodeId");
+    const newId=slug(input.value);
+
+    if(!newId){
+      alert("Node ID cannot be empty.");
+      input.value=currentId;
+      return;
+    }
+
+    if(newId===currentId){
+      return;
+    }
+
+    if(state.nodes[newId]){
+      alert("A node with this ID already exists.");
+      input.value=currentId;
+      return;
+    }
+
+    state.nodes[newId]=state.nodes[currentId];
+    delete state.nodes[currentId];
+
+    for(const node of Object.values(state.nodes)){
+      for(const reply of node.replies){
+        if(reply.next===currentId){
+          reply.next=newId;
+        }
+      }
+    }
+
+    if(state.start===currentId){
+      state.start=newId;
+    }
+
+    selected=newId;
+
+    save();
+    render();
+  };
+
+  document.getElementById("nodeText").oninput=e=>{
+  n.text=e.target.value;
+  save();
+
+  const card=[...document.querySelectorAll(".card")]
+    .find(c=>c.querySelector("strong")?.textContent===currentId);
+
+  if(card){
+    const p=card.querySelector("p");
+    if(p) p.textContent=n.text;
+  }
+};
+
+  document.querySelectorAll(".rt").forEach(x=>{
+    x.oninput=e=>{
+      const i=Number(e.target.dataset.i);
+
+      n.replies[i].text=e.target.value;
+      save();
+
+      const card=[...document.querySelectorAll(".card")]
+        .find(c=>c.querySelector("strong")?.textContent===currentId);
+
+      if(card){
+        const replies=card.querySelectorAll(".reply");
+
+        if(replies[i]){
+          const next=n.replies[i].next || "END";
+
+          replies[i].innerHTML=
+            "→ "+esc(n.replies[i].text)+" <small>("+
+            esc(next)+")</small>";
+        }
+      }
+    };
+  });
+
+  document.querySelectorAll(".rn").forEach(x=>{
+    x.value=n.replies[x.dataset.i].next;
+
+    x.onchange=e=>{
+      n.replies[e.target.dataset.i].next=e.target.value;
+      save();
+      render(false);
+    };
+  });
+
+  document.getElementById("deleteNodeBtn").addEventListener("click",()=>{
+    deleteNode(selected);
+  });
+}
+function removeReply(i){state.nodes[selected].replies.splice(i,1);save();render()}
+function drag(el,id){
+ let sx,sy,ox,oy,m=false;
+ el.onmousedown=e=>{if(e.button!==0)return;m=true;sx=e.clientX;sy=e.clientY;ox=state.nodes[id].x;oy=state.nodes[id].y;el.style.cursor="grabbing"};
+ window.addEventListener("mousemove",e=>{if(!m)return;state.nodes[id].x=Math.max(0,ox+e.clientX-sx);state.nodes[id].y=Math.max(0,oy+e.clientY-sy);el.style.left=state.nodes[id].x+"px";el.style.top=state.nodes[id].y+"px"});
+ window.addEventListener("mouseup",()=>{if(m){m=false;el.style.cursor="grab";save()}});
+}
+function encode(obj){return btoa(unescape(encodeURIComponent(JSON.stringify(obj))))}
+function decode(s){return JSON.parse(decodeURIComponent(escape(atob(s.trim()))))}
+function exportCode(){
+ const payload={version:1,name:state.name,start:state.start,nodes:state.nodes};
+ const code="NPCD1:"+encode(payload);
+ document.getElementById("code").value=code;
+ document.getElementById("errors").textContent="Exported. Put this code into the Minecraft NPC editor.";
+}
+function importCode(){
+ try{
+  let s=document.getElementById("code").value.trim();
+  if(s.startsWith("NPCD1:"))s=s.slice(6);
+  const x=decode(s);
+  validate(x);state=x;selected=state.start;save();render();
+  document.getElementById("errors").textContent="Imported successfully.";
+ }catch(e){document.getElementById("errors").textContent="Import error: "+e.message}
+}
+function validate(x){
+ if(!x||x.version!==1||!x.nodes||!x.start||!x.nodes[x.start])throw Error("Invalid NPCD1 dialogue.");
+ for(const [id,n] of Object.entries(x.nodes)){
+  if(!Array.isArray(n.replies))throw Error("Node "+id+" has invalid replies.");
+  for(const r of n.replies)if(r.next&&!x.nodes[r.next])throw Error("Reply points to missing node: "+r.next);
+ }
+}
+async function copyCode(){exportCode();await navigator.clipboard.writeText(document.getElementById("code").value);document.getElementById("errors").textContent="Copied."}
+function save(){localStorage.setItem(KEY,JSON.stringify(state))}
+function esc(s){return String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
+function js(s){return String(s).replace(/\\/g,"\\\\").replace(/'/g,"\\'")}
+const old=localStorage.getItem(KEY); if(old){try{state=JSON.parse(old);selected=state.start}catch(e){newDialogue()}}else newDialogue();
+</script>
+</body>
+</html>
